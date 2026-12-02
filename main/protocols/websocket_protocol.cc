@@ -5,8 +5,10 @@
 #include "system_info.h"
 
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <arpa/inet.h>
 #include <cJSON.h>
+#include <lwip/netdb.h>
 #include <cstring>
 #include "assets/lang_config.h"
 
@@ -14,7 +16,10 @@
 
 WebsocketProtocol::WebsocketProtocol() { event_group_handle_ = xEventGroupCreate(); }
 
-WebsocketProtocol::~WebsocketProtocol() { vEventGroupDelete(event_group_handle_); }
+WebsocketProtocol::~WebsocketProtocol() {
+    StopPingTimer();
+    vEventGroupDelete(event_group_handle_);
+}
 
 bool WebsocketProtocol::Start() {
     // Only connect to server when audio channel is needed
@@ -73,6 +78,7 @@ bool WebsocketProtocol::IsAudioChannelOpened() const {
 
 void WebsocketProtocol::CloseAudioChannel(bool send_goodbye) {
     (void)send_goodbye;  // Websocket doesn't need to send goodbye message
+    StopPingTimer();
     websocket_.reset();
 }
 
@@ -161,12 +167,20 @@ bool WebsocketProtocol::OpenAudioChannel() {
     // Callbacks run on the transport's receive task, which on 4G modems is the
     // AT event task and cannot send, so the Pong is sent from the main task.
     std::weak_ptr<WebSocket> weak_websocket = websocket_;
-    websocket_->OnPing([weak_websocket](const char* data, size_t len) {
+    websocket_->OnPing([this, weak_websocket](const char* data, size_t len) {
+        // Server liveness counts as activity so IsTimeout() keeps a healthy
+        // idle connection that only carries Ping/Pong.
+        last_incoming_time_ = std::chrono::steady_clock::now();
         Application::GetInstance().Schedule([weak_websocket, payload = std::string(data, len)]() {
             if (auto websocket = weak_websocket.lock()) {
                 websocket->SendPong(payload.data(), payload.size());
             }
         });
+    });
+
+    websocket_->OnPong([this](const char*, size_t) {
+        last_incoming_time_ = std::chrono::steady_clock::now();
+        ESP_LOGD(TAG, "Pong received");
     });
 
     websocket_->OnDisconnected([this]() {
@@ -176,6 +190,30 @@ bool WebsocketProtocol::OpenAudioChannel() {
         }
     });
 
+    // Resolve the host separately so DNS cost is visible on its own; lwip caches
+    // the answer for the TLS connect below, which would otherwise hide it in "tcp".
+    const auto connect_start = std::chrono::steady_clock::now();
+    auto elapsed_ms = [connect_start]() {
+        return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - connect_start)
+            .count();
+    };
+    std::string host = url.substr(url.find("://") + 3);
+    host = host.substr(0, host.find_first_of("/:"));
+    struct addrinfo hints = {};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* addr_result = nullptr;
+    if (lwip_getaddrinfo(host.c_str(), nullptr, &hints, &addr_result) == 0 &&
+        addr_result != nullptr) {
+        auto* addr = (struct sockaddr_in*)addr_result->ai_addr;
+        ESP_LOGI(TAG, "DNS %s -> %s, cost=%lld ms", host.c_str(), inet_ntoa(addr->sin_addr),
+                 elapsed_ms());
+        lwip_freeaddrinfo(addr_result);
+    } else {
+        ESP_LOGW(TAG, "DNS lookup for %s failed, cost=%lld ms", host.c_str(), elapsed_ms());
+    }
+    const long long dns_ms = elapsed_ms();
     ESP_LOGI(TAG, "Connecting to websocket server: %s with version: %d", url.c_str(), version_);
     if (auto connected = websocket_->Connect(url.c_str()); !connected) {
         ESP_LOGE(TAG, "Failed to connect to websocket server: %s",
@@ -183,6 +221,9 @@ bool WebsocketProtocol::OpenAudioChannel() {
         SetError(Lang::Strings::SERVER_NOT_CONNECTED, url);
         return false;
     }
+    const long long connect_total_ms = elapsed_ms();
+    ESP_LOGI(TAG, "Connected: dns=%lld ms, tcp+tls=%lld ms, total=%lld ms", dns_ms,
+             connect_total_ms - dns_ms, connect_total_ms);
 
     // Send hello message to describe the client
     auto message = GetHelloMessage();
@@ -200,6 +241,7 @@ bool WebsocketProtocol::OpenAudioChannel() {
         return false;
     }
 
+    StartPingTimer();
     if (on_audio_channel_opened_ != nullptr) {
         on_audio_channel_opened_();
     }
@@ -258,3 +300,39 @@ void WebsocketProtocol::ParseServerHello(const cJSON* root) {
 
     xEventGroupSetBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT);
 }
+
+#if CONFIG_WEBSOCKET_PING_INTERVAL_SECONDS > 0
+void WebsocketProtocol::StartPingTimer() {
+    if (ping_timer_ == nullptr) {
+        const esp_timer_create_args_t args = {
+            .callback = &WebsocketProtocol::PingTimerCallback,
+            .arg = this,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "ws_ping",
+        };
+        ESP_ERROR_CHECK(esp_timer_create(&args, &ping_timer_));
+    }
+    if (esp_timer_is_active(ping_timer_)) {
+        return;
+    }
+    ESP_ERROR_CHECK(esp_timer_start_periodic(
+        ping_timer_, (uint64_t)CONFIG_WEBSOCKET_PING_INTERVAL_SECONDS * 1000000));
+}
+
+void WebsocketProtocol::StopPingTimer() {
+    if (ping_timer_ != nullptr) {
+        esp_timer_stop(ping_timer_);  // ESP_ERR_INVALID_STATE when not running is harmless
+    }
+}
+
+void WebsocketProtocol::PingTimerCallback(void* arg) {
+    auto* self = static_cast<WebsocketProtocol*>(arg);
+    // Sending from the timer task would race the receive task; the main task
+    // already owns every other websocket send.
+    Application::GetInstance().Schedule([self]() {
+        if (self->websocket_ != nullptr && self->websocket_->IsConnected()) {
+            self->websocket_->Ping();
+        }
+    });
+}
+#endif

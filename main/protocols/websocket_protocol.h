@@ -4,9 +4,9 @@
 
 #include "protocol.h"
 
-#include <web_socket.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
-#include <freertos/event_groups.h>
+#include <web_socket.h>
 
 #define WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT (1 << 0)
 
@@ -25,10 +25,17 @@ private:
     EventGroupHandle_t event_group_handle_;
     std::shared_ptr<WebSocket> websocket_;
     int version_ = 1;
+#if CONFIG_WEBSOCKET_PING_INTERVAL_SECONDS > 0
+    esp_timer_handle_t ping_timer_ = nullptr;
+#endif
 
     void ParseServerHello(const cJSON* root);
     bool SendText(const std::string& text) override;
     std::string GetHelloMessage();
+#if CONFIG_WEBSOCKET_PING_INTERVAL_SECONDS > 0
+    void StartPingTimer();
+    void StopPingTimer();
+    static void PingTimerCallback(void* arg);
+#endif
 };
-
 #endif

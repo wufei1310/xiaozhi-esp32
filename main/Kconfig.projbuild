@@ -1096,6 +1096,45 @@ config USE_AUDIO_DEBUGGER
     help
         Enable audio debugger, send audio data through UDP to the host machine
 
+choice WIFI_IDLE_POWER_SAVE_LEVEL
+    prompt "WiFi power save level while idle"
+    default WIFI_IDLE_POWER_SAVE_LOW_POWER
+    help
+        Radio state after the device returns to idle. LOW_POWER (MAX_MODEM) sleeps
+        between beacons, so the first downlink after a long idle period can be
+        delayed by the listen interval or lost until the AP re-syncthes. BALANCED
+        (MIN_MODEM) keeps the radio awake for more of the time. PERFORMANCE
+        (NONE) never sleeps; use it on powered boards where idle current does
+        not matter and wake-to-connect latency must be minimal.
+
+config WIFI_IDLE_POWER_SAVE_LOW_POWER
+    bool "Low power (WIFI_PS_MAX_MODEM)"
+config WIFI_IDLE_POWER_SAVE_BALANCED
+    bool "Balanced (WIFI_PS_MIN_MODEM)"
+config WIFI_IDLE_POWER_SAVE_PERFORMANCE
+    bool "Performance (WIFI_PS_NONE)"
+endchoice
+
+config WIFI_WAKE_CONNECT_DELAY_MS
+    int "Delay before opening the audio channel after wake word (ms)"
+    default 0
+    range 0 1000
+    help
+        The firmware switches the radio to no-power-save as soon as the wake word
+        is detected. This adds an extra wait before the SYN goes out so the AP has
+        seen the STA awake. Only applies when the audio channel is not already open.
+
+config WEBSOCKET_PING_INTERVAL_SECONDS
+    int "Client WebSocket ping interval while connected (seconds, 0 = disabled)"
+    default 0
+    range 0 3600
+    help
+        Sends a WebSocket Ping on the idle connection at this interval, keeping
+        NAT/ARP state warm on the path and letting the device detect a dead peer.
+        Pings and Pongs in either direction count as activity for the 120 s idle
+        timeout, so an idle connection is reused on the next wake without a
+        new TCP/TLS handshake.
+
 menu "WiFi Configuration Method"
     help
         WiFi Configuration Method Selection

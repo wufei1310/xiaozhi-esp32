@@ -48,6 +48,19 @@ Application::Application() : notify_player_(audio_service_) {
     esp_timer_create(&clock_timer_args, &clock_timer_handle_);
 }
 
+// Power save level used whenever the device returns to idle. Configurable so a
+// powered board can trade idle current for a faster first connection after long
+// idle periods (WIFI_IDLE_POWER_SAVE_LEVEL in Kconfig).
+static PowerSaveLevel IdlePowerSaveLevel() {
+#if CONFIG_WIFI_IDLE_POWER_SAVE_BALANCED
+    return PowerSaveLevel::BALANCED;
+#elif CONFIG_WIFI_IDLE_POWER_SAVE_PERFORMANCE
+    return PowerSaveLevel::PERFORMANCE;
+#else
+    return PowerSaveLevel::LOW_POWER;
+#endif
+}
+
 Application::~Application() {
     notify_player_.Stop();
     if (clock_timer_handle_ != nullptr) {
@@ -384,7 +397,7 @@ void Application::HandleActivationDoneEvent() {
     // Release OTA object after activation is complete
     ota_.reset();
     auto& board = Board::GetInstance();
-    board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+    board.SetPowerSaveLevel(IdlePowerSaveLevel());
 
     if (!has_error) {
         Schedule([this]() {
@@ -453,7 +466,7 @@ void Application::CheckAssetsVersion() {
                 });
             });
 
-        board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        board.SetPowerSaveLevel(IdlePowerSaveLevel());
         vTaskDelay(pdMS_TO_TICKS(1000));
 
         if (!success) {
@@ -607,7 +620,7 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnAudioChannelClosed([this, &board]() {
-        board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        board.SetPowerSaveLevel(IdlePowerSaveLevel());
         Schedule([this]() {
             auto display = Board::GetInstance().GetDisplay();
             display->SetChatMessage("system", "");
@@ -970,6 +983,10 @@ void Application::HandleWakeWordDetectedEvent() {
 }
 
 void Application::BeginWakeWordInvoke(const std::string& wake_word) {
+    // Leave Wi-Fi power save immediately: wake word encoding takes ~300 ms and
+    // the connection is scheduled afterwards, so the radio is awake well before
+    // the SYN goes out instead of 10 ms before as in ContinueWakeWordInvoke().
+    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
     // Must run in the main task with the device in idle state
     audio_service_.EncodeWakeWord();
 
@@ -1004,6 +1021,10 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
     board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
 
     if (!protocol_->IsAudioChannelOpened()) {
+#if CONFIG_WIFI_WAKE_CONNECT_DELAY_MS > 0
+        // Give the AP time to see the STA leave power save before the SYN goes out.
+        vTaskDelay(pdMS_TO_TICKS(CONFIG_WIFI_WAKE_CONNECT_DELAY_MS));
+#endif
         if (!protocol_->OpenAudioChannel()) {
             // Return to idle so the device is not stuck in the connecting
             // state (not every failure path reports a network error), and
@@ -1220,7 +1241,7 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
     }
 
     if (!SetDeviceState(kDeviceStateNotifying)) {
-        board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        board.SetPowerSaveLevel(IdlePowerSaveLevel());
         return;
     }
 
@@ -1255,7 +1276,7 @@ void Application::StopNotification() {
     audio_service_.ResetDecoder();
     auto& board = Board::GetInstance();
     board.GetDisplay()->SetChatMessage("assistant", "");
-    board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+    board.SetPowerSaveLevel(IdlePowerSaveLevel());
     if (GetDeviceState() == kDeviceStateNotifying) {
         SetDeviceState(kDeviceStateIdle);
     }
@@ -1355,7 +1376,7 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
         ESP_LOGE(TAG,
                  "Firmware upgrade failed, restarting audio service and continuing operation...");
         audio_service_.Start();                              // Restart audio service
-        board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);  // Restore power save level
+        board.SetPowerSaveLevel(IdlePowerSaveLevel());       // Restore power save level
         Alert(Lang::Strings::ERROR, Lang::Strings::UPGRADE_FAILED, "cancel",
               Lang::Sounds::OGG_EXCLAMATION);
         vTaskDelay(pdMS_TO_TICKS(3000));
