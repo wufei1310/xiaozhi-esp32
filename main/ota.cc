@@ -96,6 +96,10 @@ std::string Ota::GetCheckVersionUrl() {
     }
     if (url.empty()) {
         url = CONFIG_OTA_URL;
+        ESP_LOGI(TAG, "OTA url: %s (NVS wifi/ota_url is empty, using CONFIG_OTA_URL default)",
+                 url.c_str());
+    } else {
+        ESP_LOGI(TAG, "OTA url: %s (from NVS wifi/ota_url)", url.c_str());
     }
     return url;
 }
@@ -156,6 +160,8 @@ NetworkResult<> Ota::CheckVersion() {
                                   "\"protocol\":" + encoded.get());
     }
     std::string method = data.length() > 0 ? "POST" : "GET";
+    ESP_LOGI(TAG, "Checking version: %s %s, request body %u bytes", method.c_str(), url.c_str(),
+             (unsigned)data.length());
     http->SetContent(std::move(data));
 
     if (auto opened = http->Open(method, url); !opened) {
@@ -174,6 +180,8 @@ NetworkResult<> Ota::CheckVersion() {
     }
 
     data = http->ReadAll();
+    ESP_LOGI(TAG, "Version check response: HTTP %d, %u bytes", *status_code,
+             (unsigned)data.length());
     http->Close();
 
     // Response: { "firmware": { "version": "1.0.0", "url": "http://" } }
@@ -226,6 +234,8 @@ NetworkResult<> Ota::CheckVersion() {
                 }
             }
         }
+        ESP_LOGI(TAG, "MQTT config saved to NVS mqtt/*, endpoint=%s",
+                 settings.GetString("endpoint").c_str());
         has_mqtt_config_ = true;
     } else {
         ESP_LOGI(TAG, "No mqtt section found !");
@@ -247,6 +257,8 @@ NetworkResult<> Ota::CheckVersion() {
                 }
             }
         }
+        ESP_LOGI(TAG, "WebSocket config saved to NVS websocket/*, url=%s",
+                 settings.GetString("url").c_str());
         has_websocket_config_ = true;
     } else {
         ESP_LOGI(TAG, "No websocket section found!");
@@ -272,6 +284,7 @@ NetworkResult<> Ota::CheckVersion() {
             tv.tv_usec = (suseconds_t)((long long)ts % 1000) * 1000;  // 剩余的毫秒转换为微秒
             settimeofday(&tv, NULL);
             has_server_time_ = true;
+            ESP_LOGI(TAG, "Server time applied: %lld (ms, timezone adjusted)", (long long)ts);
         }
     } else {
         ESP_LOGW(TAG, "No server_time section found!");
@@ -293,7 +306,9 @@ NetworkResult<> Ota::CheckVersion() {
             // Check if the version is newer, for example, 0.1.0 is newer than 0.0.1
             has_new_version_ = IsNewVersionAvailable(current_version_, firmware_version_);
             if (has_new_version_) {
-                ESP_LOGI(TAG, "New version available: %s", firmware_version_.c_str());
+                ESP_LOGI(TAG, "New version available: %s (current %s), firmware url: %s",
+                         firmware_version_.c_str(), current_version_.c_str(),
+                         firmware_url_.c_str());
             } else {
                 ESP_LOGI(TAG, "Current is the latest version");
             }
@@ -301,6 +316,9 @@ NetworkResult<> Ota::CheckVersion() {
             cJSON *force = cJSON_GetObjectItem(firmware, "force");
             if (cJSON_IsNumber(force) && force->valueint == 1) {
                 has_new_version_ = true;
+            }
+            if (has_new_version_ && cJSON_IsNumber(force) && force->valueint == 1) {
+                ESP_LOGW(TAG, "Firmware upgrade forced by server (force=1)");
             }
         }
     } else {
